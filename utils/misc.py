@@ -34,18 +34,3 @@ def hrminsec(duration):
     hours, left = duration // 3600, duration % 3600
     mins, secs = left // 60, left % 60
     return f"{hours}hrs {mins}mins {secs}secs"
-
-
-def eval_arg(arg):
-    # convert a string argument to int, float, bool, or str
-    if arg.lower() in ['true', 'false']:
-        return arg.lower() == 'true'
-    try:
-        return int(arg)
-    except ValueError:
-        pass
-    try:
-        return float(arg)
-    except ValueError:
-        pass
-    return arg

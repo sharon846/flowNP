@@ -276,27 +276,24 @@ def plot_inference_2d(X_Context, Y_Context, X_Target=None, Y_Target=None, Predic
     ax[0].set_title("Context set and predictions")
     ax[1].set_title("Variances")
 
-
     # Plot context set in blue:
     if plot_points:
         ax[0].scatter(X_Context[:, 0], X_Context[:, 1], color='black')
     if X_Context is not None and Y_Context is not None:
         ax[0].quiver(X_Context[:, 0], X_Context[:, 1], Y_Context[:, 0], Y_Context[:, 1],
-                     color='black', pivot='tail', label='Context set', scale=quiver_scale)
+                     color='black', pivot='mid', label='Context set', scale=quiver_scale)
 
     # Plot ground truth in red if given:
     if Y_Target is not None and X_Target is not None:
         ax[0].quiver(X_Target[:, 0], X_Target[:, 1], Y_Target[:, 0], Y_Target[:, 1],
-                     color='red', pivot='tail', label='Ground truth', scale=quiver_scale)
+                     color='blue', pivot='mid', label='Ground truth', scale=quiver_scale)
 
     # Plot predicted means in green:
     if Predict is not None and X_Target is not None:
-        ax[0].quiver(X_Target[:, 0], X_Target[:, 1], Predict[:, 0], Predict[:, 1], color='blue', pivot='tail',
+        ax[0].quiver(X_Target[:, 0], X_Target[:, 1], Predict[:, 0], Predict[:, 1], color='red', pivot='mid',
                      label='Predictions', scale=quiver_scale)
 
-    #leg = ax[0].legend(bbox_to_anchor=(1., 1.))
-    ax[0].set_aspect('equal', adjustable='box')
-    ax[0].axis('off')
+    leg = ax[0].legend(bbox_to_anchor=(1., 1.))
 
     if X_Target is not None and Cov_Mat is not None:
         print("Cov_Mat",Cov_Mat.shape)
@@ -397,11 +394,11 @@ def __plot_inference_2d(X_Context, Y_Context, X_Target=None, Y_Target=None, Pred
     # Plot ground truth in blue if given:
     if Y_Target is not None and X_Target is not None:
         ax[0].quiver(X_Target[:, 0], X_Target[:, 1], Y_Target[:, 0], Y_Target[:, 1],
-                     color='red', pivot='mid', label='Ground Truth', scale=quiver_scale)
+                     color='blue', pivot='mid', label='Ground Truth', scale=quiver_scale)
 
     # Plot predicted means in red:
     if Predict is not None and X_Target is not None:
-        ax[0].quiver(X_Target[:, 0], X_Target[:, 1], Predict[:, 0], Predict[:, 1], color='blue', pivot='mid',
+        ax[0].quiver(X_Target[:, 0], X_Target[:, 1], Predict[:, 0], Predict[:, 1], color='red', pivot='mid',
                      label='Predictions', scale=quiver_scale)
 
     leg = ax[0].legend(bbox_to_anchor=(1., 1.))
@@ -449,7 +446,6 @@ def __plot_inference_2d(X_Context, Y_Context, X_Target=None, Y_Target=None, Pred
 
 def plot_temperature(xc, yc, xt, yt, py, save_path):
 
-    print("Plotting temperature predictions...")
     print("xc shape:", xc.shape)
     print("yc shape:", yc.shape)
     print("xt shape:", xt.shape)
@@ -473,21 +469,20 @@ def plot_temperature(xc, yc, xt, yt, py, save_path):
     temp_xc = yc[:, 1]  # Context ground truth temperature
     temp_yc = yt[:, 1]  # Target ground truth temperature
     temp_py = py[:, 1]   # Predicted temperature
-    temp_err = torch.abs(temp_yc - temp_py)  # Absolute error
 
     # Determine the min and max temperature values for consistent scaling
-    #vmin = min(temp_xc.min(), temp_yc.min(), temp_py.min())
-    #vmax = max(temp_xc.max(), temp_yc.max(), temp_py.max())
+    vmin = min(temp_xc.min(), temp_yc.min(), temp_py.min())
+    vmax = max(temp_xc.max(), temp_yc.max(), temp_py.max())
 
     # Create a grid of points for context and target
     xc_points = xc.numpy()  # Convert tensor to numpy array
     xt_points = xt.numpy()
 
     # Create a new figure with subplots
-    fig, axs = plt.subplots(4, 1, figsize=(6, 20))
+    fig, axs = plt.subplots(3, 1, figsize=(12, 15))
 
     # Plot context ground truth temperature
-    scatter1 = axs[0].scatter(xc_points[ :, 0], xc_points[ :, 1], c=temp_xc.flatten(), cmap='coolwarm', marker='o', s=30)
+    scatter1 = axs[0].scatter(xc_points[ :, 0], xc_points[ :, 1], c=temp_xc.flatten(), cmap='coolwarm', marker='o', s=5)
     # scatter1.set_clim(vmin, vmax)
     axs[0].set_title(f'Context Ground Truth Temperature. Context points: {xc_points.shape[0]}')
     axs[0].set_xlabel('Longitude')
@@ -495,7 +490,7 @@ def plot_temperature(xc, yc, xt, yt, py, save_path):
     fig.colorbar(scatter1, ax=axs[0], label='Temperature (°C)')
 
     # Plot target ground truth temperature
-    scatter2 = axs[1].scatter(xt_points[ :, 0], xt_points[ :, 1], c=temp_yc.flatten(), cmap='coolwarm', marker='o', s=30)
+    scatter2 = axs[1].scatter(xt_points[ :, 0], xt_points[ :, 1], c=temp_yc.flatten(), cmap='coolwarm', marker='o', s=5)
     # scatter2.set_clim(vmin, vmax)
     axs[1].set_title(f'Target Ground Truth Temperature. Target points: {xt_points.shape[0]}')
     axs[1].set_xlabel('Longitude')
@@ -503,21 +498,12 @@ def plot_temperature(xc, yc, xt, yt, py, save_path):
     fig.colorbar(scatter2, ax=axs[1], label='Temperature (°C)')
 
     # Plot predicted temperature
-    scatter3 = axs[2].scatter(xt_points[ :, 0], xt_points[ :, 1], c=temp_py.flatten(), cmap='coolwarm', marker='o', s=30)
+    scatter3 = axs[2].scatter(xt_points[ :, 0], xt_points[ :, 1], c=temp_py.flatten(), cmap='coolwarm', marker='o', s=5)
     # scatter3.set_clim(vmin, vmax)
     axs[2].set_title(f'Predicted Temperature. Target points: {xt_points.shape[0]}')
     axs[2].set_xlabel('Longitude')
     axs[2].set_ylabel('Latitude')
     fig.colorbar(scatter3, ax=axs[2], label='Temperature (°C)')
-
-    # Plot predicted temperature
-    scatter4 = axs[3].scatter(xt_points[ :, 0], xt_points[ :, 1], c=temp_err.flatten(), cmap='coolwarm', marker='o', s=30)
-    scatter5 = axs[3].scatter(xc_points[ :, 0], xc_points[ :, 1], c='k', marker='x', s=30)
-    # scatter3.set_clim(vmin, vmax)
-    axs[3].set_title(f'Predicted Temperature Error Target points: {xt_points.shape[0]}')
-    axs[3].set_xlabel('Longitude')
-    axs[3].set_ylabel('Latitude')
-    fig.colorbar(scatter4, ax=axs[3], label='Temperature Error (°C)')
 
     # Adjust layout
     plt.tight_layout()

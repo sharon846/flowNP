@@ -55,7 +55,6 @@ class GPSampler(object):
         else:   
             num_ctx = num_ctx or torch.randint(low=3, high=max_num_points-3, size=[1]).item()  # Nc
             num_tar = num_tar or torch.randint(low=3, high=max_num_points-num_ctx, size=[1]).item()  # Nt
-
         
         num_points = num_ctx + num_tar  # N = Nc + Nt
         batch.x = x_range[0] + (x_range[1] - x_range[0]) \

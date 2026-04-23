@@ -143,7 +143,7 @@ class Decoder(nn.Module):
         self.fc_ctx = nn.Linear(dim_ctx, self.dim_hid, bias=False)
 
     def forward(self, encoded, x, ctx=None):
-
+    
         packed = torch.cat([encoded, x], -1)  # [B,(Nbs,)Nt,2Eh+Dx]
         hid = self.fc(packed)  # [B,(Nbs,)Nt,Dh]
         if ctx is not None:
@@ -155,7 +155,6 @@ class Decoder(nn.Module):
             mu, sigma = out.chunk(2, -1)  # [B,Nt,Dy] each
             sigma = self.sigma_bound + (1.-self.sigma_bound) * F.softplus(sigma)
             return Normal(mu, sigma)  # Normal([B,Nt,Dy])
-
 
 class NeuBootsEncoder(nn.Module):
 
@@ -283,8 +282,7 @@ class CouplingLayer(nn.Module):
 
   def split(self, x):
     assert x.shape[1] % 2 == 0
-    device = x.device
-    mask = torch.zeros(x.shape[1], device=device)
+    mask = torch.zeros(x.shape[1], device='cuda')
     mask[::2] = 1.
     if self.orientation:
       mask = 1. - mask     # flip mask orientation
@@ -293,8 +291,7 @@ class CouplingLayer(nn.Module):
     return x1, x2, mask
 
   def merge(self, x1, x2, mask):
-    device = x1.device
-    x = torch.zeros((x2.shape[0], x1.shape[1]*2, x1.shape[2]), device=device)
+    x = torch.zeros((x2.shape[0], x1.shape[1]*2, x1.shape[2]), device='cuda')
     x[:, mask.bool()] = x1
     x[:, (1-mask).bool()] = x2
     return x

@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal, MultivariateNormal
-from attrdictionary import AttrDict
+from attrdict import AttrDict
 
 from models.modules import build_mlp
 from flow_matching.solver import ODESolver
@@ -94,8 +94,7 @@ class NDP(nn.Module):
         
             num_ctx, num_tar = xc.shape[1], xt.shape[1]
             num_all = num_ctx + num_tar
-            device = xc.device
-            mask = torch.zeros(num_all, num_all, device=device)
+            mask = torch.zeros(num_all, num_all, device='cuda')
         
             embeddings = self.embedder(inp)
             encoded = self.encoder(embeddings, mask=mask)[:, -num_tar:]
@@ -183,10 +182,12 @@ class NDP(nn.Module):
                 outs.ctx_ll = log_p_y1_context.mean()
                 outs.tar_ll = (log_p_y1_all.mean()*log_p_y1_all.shape[1] - log_p_y1_context.mean()*log_p_y1_context.shape[1])/ \
                                 (log_p_y1_all.shape[1] - log_p_y1_context.shape[1])
+                outs.tar_nll = -1 * outs.tar_ll
             else:
                 outs.all_ll = log_p_y1_all
                 outs.ctx_ll = log_p_y1_context
                 outs.tar_ll = log_p_y1_all - log_p_y1_context
+                outs.tar_nll = -1 * outs.tar_ll
         
         return outs
 

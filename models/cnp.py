@@ -38,14 +38,19 @@ class CNP(nn.Module):
                 depth=dec_depth,
                 sigma_bound=sigma_bound)
 
-    def predict(self, xc, yc, xt, num_samples=None):
-        encoded = torch.cat([self.enc1(xc, yc), self.enc2(xc, yc)], -1)
-        encoded = torch.stack([encoded]*xt.shape[-2], -2)
+    def predict(self, xc, yc, xt, num_samples=None, weights=None):
+
+        r1 = self.enc1(xc, yc, mask=weights)
+        r2 = self.enc2(xc, yc, mask=weights)
+
+        encoded = torch.cat([r1, r2], -1)
+        encoded = encoded.unsqueeze(1).expand(-1, xt.shape[-2], -1)
+
         return self.dec(encoded, xt)
 
-    def forward(self, batch, num_samples=None, reduce_ll=True):
+    def forward(self, batch, num_samples=None, reduce_ll=True, weights=None):
         outs = AttrDict()
-        py = self.predict(batch.xc, batch.yc, batch.x)
+        py = self.predict(batch.xc, batch.yc, batch.x, weights=weights)
         ll = py.log_prob(batch.y).sum(-1)
 
         if self.training:
@@ -55,8 +60,12 @@ class CNP(nn.Module):
             if reduce_ll:
                 outs.ctx_ll = ll[...,:num_ctx].mean()
                 outs.tar_ll = ll[...,num_ctx:].mean()
+                outs.ctx_nll = -outs.ctx_ll
+                outs.tar_nll = -outs.tar_ll
             else:
                 outs.ctx_ll = ll[...,:num_ctx]
                 outs.tar_ll = ll[...,num_ctx:]
+                outs.ctx_nll = -outs.ctx_ll
+                outs.tar_nll = -outs.tar_ll
 
         return outs

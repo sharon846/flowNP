@@ -5,7 +5,8 @@ import yaml
 import torch
 import numpy as np
 import time
-from attrdictionary import AttrDict
+import uncertainty_toolbox as uct
+from attrdict import AttrDict
 from tqdm import tqdm
 from copy import deepcopy
 from PIL import Image
@@ -20,10 +21,9 @@ def main():
     parser = argparse.ArgumentParser()
 
     # Experiment
-    parser.add_argument('--mode', choices=['train', 'eval', 'plot', 'plot_samples'], default='train')
+    parser.add_argument('--mode', choices=['train', 'eval', 'eval_all_metrics', 'plot', 'plot_samples'], default='train')
     parser.add_argument('--expid', type=str, default='default')
     parser.add_argument('--resume', type=str, default=None)
-    parser.add_argument('--device', type=str, default=None, help='Device to use (cuda/cpu). If None, will use cuda if available.')
 
     # Data
     parser.add_argument('--max_num_points', type=int, default=200)
@@ -38,7 +38,7 @@ def main():
     parser.add_argument('--train_num_samples', type=int, default=4)
     parser.add_argument('--train_num_bs', type=int, default=10)
     parser.add_argument('--lr', type=float, default=5e-4)
-    parser.add_argument('--num_epochs', type=int, default=200)
+    parser.add_argument('--num_epochs', type=int, default=1000)
     parser.add_argument('--eval_freq', type=int, default=200)
     parser.add_argument('--save_freq', type=int, default=100)
     parser.add_argument('--obs_noise', type=float, default=0.0)
@@ -67,11 +67,6 @@ def main():
 
     args = parser.parse_args()
 
-    # Set device
-    if args.device is None:
-        args.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"Using device: {args.device}")
-
     if args.expid is not None:
         args.root = osp.join(results_path, 'celeba', args.model, args.expid)
     else:
@@ -84,13 +79,16 @@ def main():
     with open(f'configs/celeba/{args.model}.yaml', 'r') as f:
         config = yaml.safe_load(f)
 
-    model = model_cls(**config)
-    model.to(args.device)
+    if args.model in ["np", "ndp", "anp", "cnp", "canp", "bnp", "banp", "tnpd", "tnpa", "tnpnd", "fnp", "fnpd", "fnpj"]:
+        model = model_cls(**config)
+    model.cuda()
 
     if args.mode == 'train':
         train(args, model)
     elif args.mode == 'eval':
         eval(args, model)
+    elif args.mode == 'eval_all_metrics':
+        eval_all_metrics(args, model)
     elif args.mode == 'plot':
         plot(args, model)
     elif args.mode == 'plot_samples':
@@ -116,7 +114,7 @@ def train(args, model):
             optimizer, T_max=len(train_loader)*args.num_epochs)
 
     if args.resume:
-        ckpt = torch.load(osp.join(args.root, 'ckpt.tar'), weights_only=False)
+        ckpt = torch.load(osp.join(args.root, 'ckpt.tar'))
         model.load_state_dict(ckpt.model)
         optimizer.load_state_dict(ckpt.optimizer)
         scheduler.load_state_dict(ckpt.scheduler)
@@ -137,7 +135,7 @@ def train(args, model):
     for epoch in range(start_epoch, args.num_epochs+1):
         model.train()
         for (x, _) in tqdm(train_loader, ascii=True):
-            x = x.to(args.device)
+            x = x.cuda()
             batch = img_to_task(x,
                 max_num_points=args.max_num_points)
             optimizer.zero_grad()
@@ -146,10 +144,13 @@ def train(args, model):
             if args.obs_noise > 0.:
                 batch['y'] += torch.randn_like(batch['y'])*args.obs_noise
                 batch.yc = batch.y[:,:batch.xc.shape[-2]]
-                batch.yt = batch.y[:,batch.xc.shape[-2]:]
+                batch.yt = batch.y#[:,batch.xc.shape[-2]:]
                 
-            outs = model(batch, num_samples=args.train_num_samples)
-            
+            if args.model in ["np", "anp", "bnp", "banp"]:
+                outs = model(batch, num_samples=args.train_num_samples)
+            else:
+                outs = model(batch)
+
             outs.loss.backward()
             optimizer.step()
             scheduler.step()
@@ -162,6 +163,11 @@ def train(args, model):
         line += ravg.info()
         logger.info(line)
 
+        if epoch % args.eval_freq == 0:
+            logger.info(eval(args, model) + '\n')
+
+        ravg.reset()
+
         if epoch % args.save_freq == 0 or epoch == args.num_epochs:
             ckpt = AttrDict()
             ckpt.model = model.state_dict()
@@ -171,17 +177,13 @@ def train(args, model):
             ckpt.epoch = epoch + 1
             torch.save(ckpt, osp.join(args.root, 'ckpt.tar'))
 
-        if epoch % args.eval_freq == 0 or epoch == args.num_epochs:
-            logger.info(eval(args, model) + '\n')
+    args.mode = 'eval'
+    eval(args, model)
 
-        ravg.reset()
-
-    
 def gen_evalset(args):
 
     torch.manual_seed(args.eval_seed)
-    if args.device == 'cuda':
-        torch.cuda.manual_seed(args.eval_seed)
+    torch.cuda.manual_seed(args.eval_seed)
 
     eval_ds = CelebA(train=False)
     eval_loader = torch.utils.data.DataLoader(eval_ds,
@@ -196,8 +198,7 @@ def gen_evalset(args):
         )
 
     torch.manual_seed(time.time())
-    if args.device == 'cuda':
-        torch.cuda.manual_seed(time.time())
+    torch.cuda.manual_seed(time.time())
 
     path = osp.join(evalsets_path, 'celeba')
     if not osp.isdir(path):
@@ -210,9 +211,9 @@ def gen_evalset(args):
 def eval(args, model):
     if args.mode == 'eval':
         if args.ckptfile:
-            ckpt = torch.load(args.ckptfile, map_location=args.device, weights_only=False)
+            ckpt = torch.load(args.ckptfile, map_location='cuda')
         else:    
-            ckpt = torch.load(osp.join(args.root, 'ckpt.tar'), weights_only=False)
+            ckpt = torch.load(osp.join(args.root, 'ckpt.tar'))
         model.load_state_dict(ckpt.model)
         if args.eval_logfile is None:
             eval_logfile = f'eval'
@@ -235,11 +236,10 @@ def eval(args, model):
         print('generating evaluation sets...')
         gen_evalset(args)
 
-    eval_batches = torch.load(osp.join(path, filename), weights_only=False)
+    eval_batches = torch.load(osp.join(path, filename))
 
     torch.manual_seed(args.eval_seed)
-    if args.device == 'cuda':
-        torch.cuda.manual_seed(args.eval_seed)
+    torch.cuda.manual_seed(args.eval_seed)
 
     ravg = RunningAverage()
     model.eval()
@@ -253,9 +253,9 @@ def eval(args, model):
         
             
             for key, val in batch.items():
-                batch[key] = val.to(args.device)
+                batch[key] = val.cuda()
 
-            if args.model in ["np", "anp"]:
+            if args.model in ["np", "anp", "bnp", "banp"]:
                 outs = model(batch, args.eval_num_samples)
             else:
                 outs = model(batch)
@@ -264,8 +264,7 @@ def eval(args, model):
                 ravg.update(key, val)
 
     torch.manual_seed(time.time())
-    if args.device == 'cuda':
-        torch.cuda.manual_seed(time.time())
+    torch.cuda.manual_seed(time.time())
 
     line = f'{args.model}:{args.expid} '
     if args.t_noise is not None:
@@ -278,24 +277,109 @@ def eval(args, model):
     return line
 
 
+def eval_all_metrics(args, model):
+    ckpt = torch.load(os.path.join(args.root, 'ckpt.tar'), map_location='cuda')
+    model.load_state_dict(ckpt.model)
+
+    path = osp.join(evalsets_path, 'celeba')
+    if not osp.isdir(path):
+        os.makedirs(path)
+    filename = f'no_noise.tar' if args.t_noise is None else \
+        f'_{args.t_noise}.tar'
+    if not osp.isfile(osp.join(path, filename)):
+        print('generating evaluation sets...')
+        gen_evalset(args)
+
+    eval_batches = torch.load(osp.join(path, filename))
+
+    torch.manual_seed(args.eval_seed)
+    torch.cuda.manual_seed(args.eval_seed)
+
+    model.eval()
+    with torch.no_grad():
+        ravgs = [RunningAverage() for _ in range(3)] # 3 types of metrics
+        for batch in tqdm(eval_batches, ascii=True):
+            for key, val in batch.items():
+                batch[key] = val.cuda()
+            
+            if args.model in ["np", "anp", "bnp", "banp", "fnp", "fnpd", "fnpj", "ndp"]:
+                outs = model.predict(batch.xc, batch.yc, batch.xt, num_samples=args.eval_num_samples)
+                ll = model(batch, num_samples=args.eval_num_samples)
+            elif args.model in ["tnpa", "tnpnd"]:
+                outs = model.predict(
+                    batch.xc, batch.yc, batch.xt,
+                    num_samples=args.eval_num_samples
+                )
+                ll = model(batch)
+            else:
+                outs = model.predict(batch.xc, batch.yc, batch.xt)
+                ll = model(batch)
+
+            mean, std = outs.loc, outs.scale
+
+            # shape: (num_samples, 1, num_points, 1)
+            if mean.dim() == 4:
+                var = std.pow(2).mean(dim=0) + mean.pow(2).mean(dim=0) - mean.mean(dim=0).pow(2)
+                std = var.sqrt().squeeze(0)
+                mean = mean.mean(dim=0).squeeze(0)
+            
+            mean, std = mean.squeeze().cpu().numpy().flatten(), std.squeeze().cpu().numpy().flatten()
+            yt = batch.yt.squeeze().cpu().numpy().flatten()
+
+            acc = uct.metrics.get_all_accuracy_metrics(mean, yt, verbose=False)
+            sharpness = uct.metrics.get_all_sharpness_metrics(std, verbose=False)
+            scoring_rule = {'tar_ll': ll.tar_ll.item()}
+
+            batch_metrics = [acc, sharpness, scoring_rule]
+            for i in range(len(batch_metrics)):
+                ravg, batch_metric = ravgs[i], batch_metrics[i]
+                for k in batch_metric.keys():
+                    ravg.update(k, batch_metric[k])
+
+    torch.manual_seed(time.time())
+    torch.cuda.manual_seed(time.time())
+
+    line = f'{args.model}:{args.expid} '
+    if args.t_noise is not None:
+        line += f'tn {args.t_noise} '
+    
+    line += '\n'
+
+    for ravg in ravgs:
+        line += ravg.info()
+        line += '\n'
+
+    filename = f'eval_all_metrics_use_mean'
+    if args.t_noise is not None:
+        filename += f'_{args.t_noise}'
+    filename += '.log'
+    logger = get_logger(osp.join(results_path, 'celeba', args.model, args.expid, filename), mode='w')
+    logger.info(line)
+
+    return line
+
+
 def plot(args, model):
     if args.mode == 'plot':
         if args.ckptfile:
-            ckpt = torch.load(args.ckptfile, map_location=args.device, weights_only=False)
+            ckpt = torch.load(args.ckptfile, map_location='cuda')
         else:    
-            ckpt = torch.load(osp.join(args.root, 'ckpt.tar'), weights_only=False)
+            ckpt = torch.load(osp.join(args.root, 'ckpt.tar'))
         model.load_state_dict(ckpt.model)
 
     eval_ds = CelebA(train=False)
     torch.manual_seed(args.plot_seed)
     rand_ids = torch.randperm(len(eval_ds))[:args.plot_num_imgs]
     test_data = [eval_ds[i][0] for i in rand_ids]
-    test_data = torch.stack(test_data, dim=0).to(args.device)
+    test_data = torch.stack(test_data, dim=0).cuda()
     batch = img_to_task(test_data, max_num_points=None, num_ctx=args.plot_num_ctx, target_all=True)
     
     model.eval()
     with torch.no_grad():
-        outs = model.predict(batch.xc, batch.yc, batch.xt, num_samples=args.eval_num_samples)
+        if args.model in ["np", "anp", "bnp", "banp", "tnpa", "tnpnd", "fnp", "fnpd", "fnpj", "ndp"]:
+            outs = model.predict(batch.xc, batch.yc, batch.xt, num_samples=args.eval_num_samples)
+        else:
+            outs = model.predict(batch.xc, batch.yc, batch.xt)
 
     
     mean = outs.mean
@@ -333,14 +417,14 @@ def plot(args, model):
 
 def plot_samples(args, model):
     if args.mode == 'plot_samples':
-        ckpt = torch.load(osp.join(args.root, 'ckpt.tar'), weights_only=False)
+        ckpt = torch.load(osp.join(args.root, 'ckpt.tar'))
         model.load_state_dict(ckpt.model)
 
     eval_ds = CelebA(train=True)
     torch.manual_seed(args.plot_seed)
     rand_ids = torch.randperm(len(eval_ds))[:args.plot_num_imgs]
     test_data = [eval_ds[i][0] for i in rand_ids]
-    test_data = torch.stack(test_data, dim=0).to(args.device)
+    test_data = torch.stack(test_data, dim=0).cuda()
 
     list_num_ctx = [10, 20, 50, 100, 150]
     batches = [img_to_task(test_data, max_num_points=None, num_ctx=i, target_all=True) for i in list_num_ctx]
@@ -349,7 +433,10 @@ def plot_samples(args, model):
     model.eval()
     with torch.no_grad():
         for batch in batches:
-            samples = model.predict(batch.xc, batch.yc, batch.xt, num_samples=args.eval_num_samples)
+            if args.model in ["np", "anp", "bnp", "banp", "tnpa", "tnpnd", "fnp", "fnpd", "fnpj"]:
+                samples = model.predict(batch.xc, batch.yc, batch.xt, num_samples=args.eval_num_samples)
+            else:
+                samples = model.predict(batch.xc, batch.yc, batch.xt)
             all_samples.append(samples)
 
     save_dir = osp.join(args.root, 'sample_plots')

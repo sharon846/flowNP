@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 from torch.distributions import kl_divergence
-from attrdictionary import AttrDict
+from attrdict import AttrDict
 
 from utils.misc import stack, logmeanexp
 from utils.sampling import sample_subset
@@ -102,6 +102,8 @@ class ANP(nn.Module):
             if reduce_ll:
                 outs.ctx_ll = ll[...,:num_ctx].mean()
                 outs.tar_ll = ll[...,num_ctx:].mean()
+                outs.ctx_nll = -outs.ctx_ll
+                outs.tar_nll = -outs.tar_ll
             else:
                 outs.ctx_ll = ll[...,:num_ctx]
                 outs.tar_ll = ll[...,num_ctx:]

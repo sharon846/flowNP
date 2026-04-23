@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal, MultivariateNormal
-from attrdictionary import AttrDict
+from attrdict import AttrDict
 
 from models.modules import build_mlp
 from flow_matching.solver import ODESolver
@@ -57,8 +57,7 @@ class FNP(nn.Module):
         
             num_ctx, num_tar = xc.shape[1], xt.shape[1]
             num_all = num_ctx + num_tar
-            device = xc.device
-            mask = torch.zeros(num_all, num_all, device=device)
+            mask = torch.zeros(num_all, num_all, device='cuda')
         
             embeddings = self.embedder(inp)
             encoded = self.encoder(embeddings, mask=mask)[:, -num_tar:]
@@ -84,16 +83,16 @@ class FNP(nn.Module):
         self.solver = ODESolver(velocity_model=self.predict_velocity)
 
  
-    def forward(self, batch, num_samples=None, reduce_ll=True):
+    def forward(self, batch, num_samples=None, reduce_ll=True, compress=False):
         outs = AttrDict()
-        if self.training:
+        if self.training or compress:
             y0 = torch.randn_like(batch.yt).to(batch.yt.device)
             t = torch.rand(size=(y0.shape[0], y0.shape[1], 1)).to(y0.device)
             yt = t*batch.yt + (1-t)*y0
             
             pred = self.predict_velocity(yt, t, batch)
             outs.loss = nn.MSELoss()(pred, batch.yt-y0)
-        else:
+        if not self.training or compress:
             y1 = batch.yt
             gaussian_log_density = MultivariateNormal(
                 torch.zeros(y1.shape[2], device=y1.device), 
@@ -105,8 +104,10 @@ class FNP(nn.Module):
             
             if reduce_ll:
                 outs.tar_ll = log_p_y1.mean()
+                outs.tar_nll = -outs.tar_ll
             else:
                 outs.tar_ll = log_p_y1
+                outs.tar_nll = -outs.tar_ll
         
         return outs
 
@@ -132,3 +133,10 @@ class FNP(nn.Module):
             yt += (alpha*pred + sigma*torch.randn_like(yt).to(yt.device))/T
         
         return Normal(yt[:, xc.shape[1]:].reshape(num_samples, batch_size, num_target, yc.shape[2]), self.fake_output_scale)
+
+    @torch.no_grad()
+    def sample(self, xc, yc, xt, num_samples=50, return_dist=False):
+        dist = self.predict(xc=xc, yc=yc, xt=xt, num_samples=num_samples)  # Normal(...)
+        if return_dist:
+            return dist
+        return dist.sample()  # or dist.sample()

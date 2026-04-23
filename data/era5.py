@@ -30,7 +30,7 @@ torch.set_default_dtype(torch.float)
 A data set class to deal with the ERA5 weather data set.
 '''
 
-era5_dataset_path = os.path.join(datasets_path, 'era5')
+era5_dataset_path = os.path.join(datasets_path, 'ERA5')
 
 
 class ERA5Dataset(utils.Dataset):

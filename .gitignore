@@ -1,7 +1,6 @@
-*__pycache__*
-*results*
-*evalsets*
-*datasets*
-# pixi environments
-.pixi/*
-!.pixi/config.toml
+data/EMNIST
+data/FFHQ
+output
+_plots
+_plots_gp
+__pycache__

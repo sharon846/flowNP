@@ -15,10 +15,11 @@ import torch.nn as nn
 import math
 import time
 import matplotlib.pyplot as plt
-from attrdictionary import AttrDict
+from addict import Dict
 from tqdm import tqdm
 from copy import deepcopy
 import numpy as np
+#import uncertainty_toolbox as uct
 
 from utils.misc import load_module, logmeanexp
 from utils.paths import results_path, evalsets_path
@@ -40,7 +41,6 @@ def main():
     parser.add_argument('--expid', type=str, default='default', help='Identifier for the experiment')
     parser.add_argument('--resume', action='store_true', default=False,
                         help='Flag to resume training from the last checkpoint')
-    parser.add_argument('--device', type=str, default=None, help='Device to use (cuda/cpu). If None, will use cuda if available.')
     parser.add_argument('--model', type=str, default='cnp', help='Specifies the model to use')
     parser.add_argument('--modelconfig', type=str, default=None, help='Specifies the model configuration file')
     parser.add_argument('--place', type=str,  default="US", help='Place of evaluation data')
@@ -65,30 +65,24 @@ def main():
     parser.add_argument('--eval_obs_noise', type=float, default=None) # defaults to obs_noise
 
     # plot parameters
-    parser.add_argument('--plot_batch_size', type=int, default=4, help='Batch size for plotting')
+    parser.add_argument('--plot_batch_size', type=int, default=16, help='Batch size for plotting')
     parser.add_argument('--plot_random_samples', action='store_true', default=False, help='Flag to indicate random samples for plotting')
-    parser.add_argument('--plot_num_samples', type=int, default=5, help='Number of samples for plotting')
+    parser.add_argument('--plot_num_samples', type=int, default=30, help='Number of samples for plotting')
         
     args = parser.parse_args()
-
-    # Set device
-    if args.device is None:
-        args.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"Using device: {args.device}")
 
     if args.eval_obs_noise is None:
         args.eval_obs_noise = args.obs_noise
     
     if args.seed is not None:
         torch.manual_seed(args.seed)
-        if args.device == 'cuda':
-            torch.cuda.manual_seed(args.seed)
+        torch.cuda.manual_seed(args.seed)
 
     model_cls = getattr(load_module(f'models/{args.model}.py'), args.model.upper())
     modelconfig = args.modelconfig if args.modelconfig is not None else f'configs/era5/{args.model}.yaml'
     with open(modelconfig, 'r') as f:
         config = yaml.safe_load(f)
-    model = model_cls(**config).to(args.device)
+    model = model_cls(**config).cuda()
 
     args.root = osp.join(results_path, 'era5', args.model, args.expid)
 
@@ -150,8 +144,10 @@ def train(args, model):
                 batch.yt = batch.y[:,batch.xc.shape[-2]:]
         
             optimizer.zero_grad()
-            outs = model(batch, args.num_samples)
-            
+            if args.model in ["np", "anp", "bnp", "banp"]:
+                outs = model(batch, args.num_samples)
+            else:
+                outs = model(batch)
             loss = outs.loss
             loss.backward()
             optimizer.step()
@@ -174,7 +170,7 @@ def train(args, model):
         ravg.reset()
 
         if epoch % args.save_freq == 0 or epoch == args.num_epochs:
-            ckpt = AttrDict()
+            ckpt = Dict()
             ckpt.model = model.state_dict()
             ckpt.optimizer = optimizer.state_dict()
             ckpt.scheduler = scheduler.state_dict()
@@ -187,8 +183,7 @@ def train(args, model):
 def gen_evalset(args):
     # Set random seed for reproducibility
     torch.manual_seed(args.eval_seed)
-    if args.device == 'cuda':
-        torch.cuda.manual_seed(args.eval_seed)
+    torch.cuda.manual_seed(args.eval_seed)
 
     # Load the dataset
     eval_ds = ERA5Dataset(mode='valid')
@@ -199,13 +194,12 @@ def gen_evalset(args):
     i = 0
     for b in tqdm(eval_loader, ascii=True):
         batches.append( era5_to_task(b))
-        i = i + 1
-        if i == 10:
-            break
-
+        i= i+1
+        if i==10:
+        	break
+    
     torch.manual_seed(time.time())
-    if args.device == 'cuda':
-        torch.cuda.manual_seed(time.time())
+    torch.cuda.manual_seed(time.time())
 
     path = osp.join(evalsets_path, 'era5')
     if not osp.isdir(path):
@@ -242,8 +236,7 @@ def eval(args, model, epoch=None):
     eval_batches = torch.load(osp.join(path, filename), weights_only=False)
 
     torch.manual_seed(args.eval_seed)
-    if args.device == 'cuda':
-        torch.cuda.manual_seed(args.eval_seed)
+    torch.cuda.manual_seed(args.eval_seed)
 
     ravg = RunningAverage()
     model.eval()
@@ -253,22 +246,24 @@ def eval(args, model, epoch=None):
         for batch in tqdm(eval_batches, ascii=True):
             print('stats:', batch.x.mean(axis=[1, 0]), '+-', batch.x.std(axis=[1, 0]), batch.y.mean(axis=[1, 0]), '+-', batch.y.std(axis=[1, 0]))
             for key, val in batch.items():
-                batch[key] = val.to(args.device)
+                batch[key] = val.cuda()
 
             if args.eval_obs_noise > 0.:
                 batch['y'] += torch.randn_like(batch['y'])*args.eval_obs_noise
                 batch.yc = batch.y[:,:batch.xc.shape[-2]]
                 batch.yt = batch.y[:,batch.xc.shape[-2]:]
         
-            outs = model(batch, args.eval_num_samples)
-            
+            if args.model in ["np", "anp", "bnp", "banp"]:
+                outs = model(batch, args.eval_num_samples)
+            else:
+                outs = model(batch)
+
             for key, val in outs.items():
                 ravg.update(key, val)
 
 
     torch.manual_seed(time.time())
-    if args.device == 'cuda':
-        torch.cuda.manual_seed(time.time())
+    torch.cuda.manual_seed(time.time())
 
     line = f'{args.model}:{args.expid} {"ERA5"}_{args.place} '
 
@@ -286,8 +281,7 @@ def plot(args, model, batch=None, suffix=''):
     if batch is None:
         if args.eval_seed is not None:
             torch.manual_seed(args.eval_seed)
-            if args.device == 'cuda':
-                torch.cuda.manual_seed(args.eval_seed)
+            torch.cuda.manual_seed(args.eval_seed)
 
         args.max_ctx_points = (41 * 41) - 1 if args.max_ctx_points is None else args.max_ctx_points
 
@@ -301,7 +295,7 @@ def plot(args, model, batch=None, suffix=''):
         else:
             batch = next(iter(eval_loader))
 
-        batch = era5_to_task(batch, max_ctx_points=args.max_ctx_points, device=args.device)
+        batch = era5_to_task(batch, max_ctx_points=args.max_ctx_points, device='cuda')
 
 
 
@@ -311,12 +305,16 @@ def plot(args, model, batch=None, suffix=''):
         ckpt = torch.load(osp.join(args.root, 'ckpt.tar'), weights_only=False)
         model.load_state_dict(ckpt.model)
         model.eval()
+        # with torch.no_grad():
+        #     outs = model(batch, num_samples=args.eval_num_samples)
+        #     print(f'ctx_ll {outs.ctx_ll.item():.4f}, tar_ll {outs.tar_ll.item():.4f}')
 
     print("model has been loaded")
 
     results = []
     with torch.no_grad():
         if isinstance(batch, list):
+            print("batch is a list")
             for b in range(args.plot_batch_size):
                 if args.plot_random_samples:
                     bb = random.randint(0, len(batch) - 1)
@@ -330,13 +328,23 @@ def plot(args, model, batch=None, suffix=''):
                 context, concat = task_to_era5(batch[bb])
                 results.append((context, concat))
         else:
+            # print("batch is not a list")
+
             py = model.predict(batch.xc, batch.yc, batch.xt, num_samples=args.plot_num_samples)
+
+
             Means, Covs = py.mean, py.variance
+
             mean_0 = Means.mean(dim=0)
+
+
+
+            # In your plotting code
             plot_inference_2d(batch.xc[0].cpu(), batch.yc[0, :, [2, 3]].cpu(),
                               X_Target=batch.xt[0].cpu(), Y_Target=batch.yt[0, :, [2, 3]].cpu(),
                               Predict=mean_0[0,:,[2,3]].detach().cpu(), Cov_Mat=Covs[0][0,:,[2,3]].detach().cpu(),
                               title="", size_scale=2, ellip_scale=0.8, quiver_scale=15, plot_points=False,out_path=args.root)
+
             """
             # Translate the data back to original scale
             """
@@ -346,6 +354,7 @@ def plot(args, model, batch=None, suffix=''):
             _, mean_0 = eval_ds.translater.translate_to_original_scale(batch.xt.cpu(), Means[0].cpu())
 
             plot_temperature(batch.xc[0].cpu(), batch.yc[0].cpu(),batch.xt[0].cpu(), batch.yt[0].cpu(),mean_0[0,:,:].detach().cpu(),save_path=args.root+"/temperature_plot.png")
+
 
 if __name__ == '__main__':
     main()

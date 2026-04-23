@@ -3,16 +3,11 @@ from attrdictionary import AttrDict
 from torch.distributions import StudentT
 
 def img_to_task(img, num_ctx=None,
-        max_num_points=None, ctx_mode=0, target_all=False, t_noise=None):
+        max_num_points=None, ctx_mode=0, target_all=False):
 
     B, C, H, W = img.shape
     num_pixels = H*W
     img = img.view(B, C, -1)
-
-    if t_noise is not None:
-        if t_noise == -1:
-            t_noise = 0.09 * torch.rand(img.shape)
-        img += t_noise * StudentT(2.1).rsample(img.shape)
 
     batch = AttrDict()
     max_num_points = max_num_points or num_pixels
@@ -40,6 +35,20 @@ def img_to_task(img, num_ctx=None,
 
     return batch
 
+def img_to_same_ctx_target(img, ctx_mode=1):
+    batch = img_to_task(
+        img,
+        num_ctx=img.shape[2] * img.shape[3],
+        ctx_mode=ctx_mode,
+        target_all=True
+    )
+
+    # make targets identical to context
+    batch.xt = batch.xc
+    batch.yt = batch.yc
+
+    return batch
+
 def coord_to_img(x, y, shape):
     x = x.cpu()
     y = y.cpu()
@@ -60,6 +69,27 @@ def coord_to_img(x, y, shape):
 
     return I
 
+def task_to_img_single(x,y, shape):
+    x = x.cpu()
+    y = y.cpu()
+    
+    B = x.shape[0]
+    C, H, W = shape
+
+    x1, x2 = x[...,0], x[...,1]
+    x1 = ((x1+1)*(H-1)/2).round().long().clamp(0, H-1)
+    x2 = ((x2+1)*(W-1)/2).round().long().clamp(0, W-1)
+
+    task_img = torch.zeros(B, 3, H, W).to(x.device)
+    task_img[:,2,:,:] = 1.0
+    task_img[:,1,:,:] = 0.4
+    for b in range(B):
+        for c in range(3):
+            task_img[b,c,x1[b],x2[b]] = y[b,:,min(c,C-1)] + 0.5
+    task_img = task_img.clamp(0, 1)
+    
+    return task_img
+
 def task_to_img(xc, yc, xt, yt, shape):
     xc = xc.cpu()
     yc = yc.cpu()
@@ -70,12 +100,12 @@ def task_to_img(xc, yc, xt, yt, shape):
     C, H, W = shape
 
     xc1, xc2 = xc[...,0], xc[...,1]
-    xc1 = ((xc1+1)*(H-1)/2).round().long()
-    xc2 = ((xc2+1)*(W-1)/2).round().long()
+    xc1 = ((xc1+1)*(H-1)/2).round().long().clamp(0, H-1)
+    xc2 = ((xc2+1)*(W-1)/2).round().long().clamp(0, W-1)
 
     xt1, xt2 = xt[...,0], xt[...,1]
-    xt1 = ((xt1+1)*(H-1)/2).round().long()
-    xt2 = ((xt2+1)*(W-1)/2).round().long()
+    xt1 = ((xt1+1)*(H-1)/2).round().long().clamp(0, H-1)
+    xt2 = ((xt2+1)*(W-1)/2).round().long().clamp(0, W-1)
 
     task_img = torch.zeros(B, 3, H, W).to(xc.device)
     task_img[:,2,:,:] = 1.0
