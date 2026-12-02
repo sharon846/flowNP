@@ -112,9 +112,46 @@ class TNPA(TNP):
             mean, std = mean[dim_sample, dim_batch, deperm_ids], std[dim_sample, dim_batch, deperm_ids]
 
         if return_samples:
-            return unsqueeze(batch_stacked.yt)
+            yt = unsqueeze(batch_stacked.yt)
+            if self.permute:
+                # samples were generated in permuted order; restore xt order
+                yt = yt[dim_sample, dim_batch, deperm_ids]
+            return yt
 
         return Normal(mean, std)
 
-    def sample(self, xc, yc, xt, num_samples=50):
-        return self.predict(xc, yc, xt, num_samples, return_samples=True)
+    def sample(self, xc, yc, xt, num_samples, avg_by=1, return_samples=False):
+
+        if return_samples:
+            # actual autoregressive draws (the sampled yt), no mean-hedging
+            y = self.predict(
+                xc,
+                yc,
+                xt,
+                num_samples=num_samples * avg_by,
+                return_samples=True,
+            )                                   # (num_samples*avg_by, B, T, C)
+            B, T, C = y.shape[1:]
+            y = y.view(num_samples, avg_by, B, T, C)
+            return y.mean(dim=1)
+
+        outs = self.predict(
+            xc,
+            yc,
+            xt,
+            num_samples=num_samples * avg_by
+        )
+
+        mean = outs.mean
+
+        B, T, C = mean.shape[1:]
+
+        mean = mean.view(
+            num_samples,
+            avg_by,
+            B,
+            T,
+            C
+        )
+
+        return mean.mean(dim=1)

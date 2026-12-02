@@ -1,3 +1,9 @@
+# run from anywhere: put the repo root on sys.path and make it the cwd (paths are root-relative)
+import os as _os, sys as _sys
+_ROOT = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+_sys.path.insert(0, _ROOT)
+_os.chdir(_ROOT)
+
 import os
 import os.path as osp
 import argparse
@@ -10,8 +16,10 @@ from attrdict import AttrDict
 from tqdm import tqdm
 from copy import deepcopy
 from PIL import Image
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
 
-from data.image import img_to_task, task_to_img
+from data.image import img_to_task, task_to_img, task_to_img_single, img_to_same_ctx_target
 from data.celeba import CelebA
 from utils.misc import load_module
 from utils.paths import results_path, evalsets_path
@@ -21,9 +29,10 @@ def main():
     parser = argparse.ArgumentParser()
 
     # Experiment
-    parser.add_argument('--mode', choices=['train', 'eval', 'eval_all_metrics', 'plot', 'plot_samples'], default='train')
+    parser.add_argument('--mode', choices=['train', 'eval', 'eval_all_metrics', 'plot', 'compress', 'plot_samples'], default='train')
     parser.add_argument('--expid', type=str, default='default')
     parser.add_argument('--resume', type=str, default=None)
+    parser.add_argument('--device', type=str, default=None, help='Device to use (cuda/cpu). If None, will use cuda if available.')
 
     # Data
     parser.add_argument('--max_num_points', type=int, default=200)
@@ -42,6 +51,13 @@ def main():
     parser.add_argument('--eval_freq', type=int, default=200)
     parser.add_argument('--save_freq', type=int, default=100)
     parser.add_argument('--obs_noise', type=float, default=0.0)
+
+    # Compress
+    parser.add_argument('--comp_num_ctx', type=int, default=50)
+    parser.add_argument('--comp_num_tar', type=int, default=50)
+    parser.add_argument('--num_repr', type=int, default=50)
+    parser.add_argument('--comp_init_method', type=str, default='full-ctx', choices=['random', 'grid', 'values', 'locations', 'full-ctx', 'full-uni'])
+    parser.add_argument('--animate_freq', type=int, default=1000)
 
     # Eval
     parser.add_argument('--eval_seed', type=int, default=0)
@@ -66,6 +82,11 @@ def main():
     parser.add_argument('--t_noise', type=float, default=None)
 
     args = parser.parse_args()
+
+    # Set device
+    if args.device is None:
+        args.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    print(f"Using device: {args.device}")
 
     if args.expid is not None:
         args.root = osp.join(results_path, 'celeba', args.model, args.expid)
@@ -93,6 +114,8 @@ def main():
         plot(args, model)
     elif args.mode == 'plot_samples':
         plot_samples(args, model)
+    elif args.mode == 'compress':
+        compress(args, model)
 
 def train(args, model):
     if osp.exists(args.root + '/ckpt.tar'):
@@ -140,11 +163,10 @@ def train(args, model):
                 max_num_points=args.max_num_points)
             optimizer.zero_grad()
 
-
             if args.obs_noise > 0.:
                 batch['y'] += torch.randn_like(batch['y'])*args.obs_noise
                 batch.yc = batch.y[:,:batch.xc.shape[-2]]
-                batch.yt = batch.y#[:,batch.xc.shape[-2]:]
+                batch.yt = batch.y[:,batch.xc.shape[-2]:]
                 
             if args.model in ["np", "anp", "bnp", "banp"]:
                 outs = model(batch, num_samples=args.train_num_samples)
@@ -192,10 +214,23 @@ def gen_evalset(args):
 
     batches = []
     for x, _ in tqdm(eval_loader, ascii=True):
-        batches.append(img_to_task(
-            x, max_num_points=args.max_num_points,
-            t_noise=args.t_noise)
-        )
+        if args.mode == 'compress':
+            x = x.to(args.device)
+            b,c,h,w = x.shape
+            if 'recon' in args.expid:   # full image mode
+                batch = img_to_same_ctx_target(x, args.comp_num_ctx)
+            else:
+                batch = img_to_task(
+                    x, max_num_points=args.comp_num_ctx+args.comp_num_tar,
+                    num_ctx=args.comp_num_ctx, target_all=True
+                )
+            batch_tr, batch_te = replace_with_representatives(batch, args.num_repr, args.comp_init_method, img=x)
+            batches.append({"batch_tr": batch_tr, "batch_te": batch_te, "orig": batch})
+        else:
+            batches.append(img_to_task(
+                x, max_num_points=args.max_num_points,
+                t_noise=args.t_noise)
+            )
 
     torch.manual_seed(time.time())
     torch.cuda.manual_seed(time.time())
@@ -207,6 +242,424 @@ def gen_evalset(args):
     filename = 'no_noise.tar' if args.t_noise is None else \
             f'{args.t_noise}.tar'
     torch.save(batches, osp.join(path, filename))
+
+
+def grid_representatives(img, num_repr):
+    """Evenly spaced g x g pixel grid (cell centers) and the image values at those pixels."""
+    B, C, H, W = img.shape
+    g = int(round(num_repr ** 0.5))
+    if g * g != num_repr:
+        raise ValueError(f'grid init requires num_repr to be a perfect square, got {num_repr}')
+
+    rows = ((torch.arange(g, device=img.device) + 0.5) * H / g).long()
+    cols = ((torch.arange(g, device=img.device) + 0.5) * W / g).long()
+    r, c = torch.meshgrid(rows, cols, indexing='ij')
+    r, c = r.reshape(-1), c.reshape(-1)
+
+    # same coordinate / value conventions as img_to_task
+    xc = torch.stack([2*r.float()/(H-1) - 1, 2*c.float()/(W-1) - 1], -1)
+    xc = xc[None].repeat(B, 1, 1)
+    yc = img[:, :, r, c].transpose(-2, -1) - 0.5
+    return xc, yc
+
+
+def replace_with_representatives(batch, num_repr, init_method, img=None):
+    """
+    Gets:
+        num_repr   - Number of inducing points
+        img        - (B, C, H, W) source images, required for init_method='grid'
+    Returns:
+        batch_tr  - modified batch where xc,yc are targets (to learn inducing pts)
+        batch_te  - modified batch where xt,yt are targets (to test inducing pts)
+
+    random: locations are context random + values are f(x,y) and fixed
+    grid: locations are constant distributed over image grid + values are f(x,y) and fixed
+    values: locations are context random and fixed + values are f(x,y) and learned
+    locations: locations are context random and learned + values are f(x,y) and fixed
+    full-ctx: locations are context random and learned + values are f(x,y) and learned.
+    full-uni: locations are uniform random and learned + values are f(x,y) and learned.
+    """
+
+    B = len(batch.xc)
+    R = num_repr
+    device = batch.xc.device
+
+    learn_x = init_method in ('locations', 'full-ctx', 'full-uni')
+    learn_y = init_method in ('values', 'full-ctx', 'full-uni')
+
+    if init_method == 'grid':
+        assert img is not None, 'grid init requires the source images'
+        new_xc, new_yc = grid_representatives(img, R)
+    else:
+        xc_min = batch.xc.amin(dim=(0, 1), keepdim=True)   # (1, 1, 2)
+        xc_max = batch.xc.amax(dim=(0, 1), keepdim=True)
+        yc_min = batch.yc.min(dim=1, keepdim=True).values
+        yc_max = batch.yc.max(dim=1, keepdim=True).values
+        new_xc = xc_min + (xc_max - xc_min) * torch.rand(B, R, 2, device=device)
+        new_yc = yc_min + (yc_max - yc_min) * torch.rand(B, R, batch.yc.shape[-1], device=device)
+
+        if init_method != 'full-uni':
+            n = min(num_repr, batch.xc.shape[1])
+            idx = torch.randperm(batch.xc.shape[1])[:n]
+            new_xc[:, :n] = batch.xc[:, idx].clone()
+            new_yc[:, :n] = batch.yc[:, idx].clone()
+
+    if learn_y:
+        new_yc = (new_yc + 0.5).clamp(1e-6, 1 - 1e-6)
+        new_yc_raw = torch.logit(new_yc)
+        new_yc_raw.requires_grad_()
+        new_yc = torch.sigmoid(new_yc_raw) - 0.5
+
+    if learn_x:
+        new_xc = new_xc.clamp(-1 + 1e-6, 1 - 1e-6)
+        new_xc_raw = torch.atanh(new_xc)
+        new_xc_raw.requires_grad_()
+        new_xc = torch.tanh(new_xc_raw)
+
+    batch_tr = type(batch)()
+    batch_tr.xc = new_xc
+    batch_tr.yc = new_yc
+    if learn_x:
+        batch_tr.xc_raw = new_xc_raw
+    if learn_y:
+        batch_tr.yc_raw = new_yc_raw
+    batch_tr.xt = batch.xc.clone()
+    batch_tr.yt = batch.yc.clone()
+    batch_tr.x = torch.cat([batch_tr.xc, batch_tr.xt], dim=1)
+    batch_tr.y = torch.cat([batch_tr.yc, batch_tr.yt], dim=1)
+
+    batch_te = type(batch)()
+    batch_te.xc = new_xc.detach()
+    batch_te.yc = new_yc.detach()
+    if learn_x:
+        batch_te.xc_raw = new_xc_raw
+    if learn_y:
+        batch_te.yc_raw = new_yc_raw
+    batch_te.xt = batch.xt.clone()
+    batch_te.yt = batch.yt.clone()
+    batch_te.x = torch.cat([batch_te.xc, batch_te.xt], dim=1)
+    batch_te.y = torch.cat([batch_te.yc, batch_te.yt], dim=1)
+
+    return batch_tr, batch_te
+
+
+def collect_learnable_pts(batches):
+    # only *_raw tensors are learnable; empty for 'random' / 'grid'
+    lst = []
+    for batch in batches:
+        if hasattr(batch['batch_tr'], 'xc_raw'):
+            lst.append(batch['batch_tr'].xc_raw)
+        if hasattr(batch['batch_tr'], 'yc_raw'):
+            lst.append(batch['batch_tr'].yc_raw)
+
+    return lst
+
+def _decode_yc(batch):
+    """If *_raw exists, recompute xc/yc from raw params and update x/y."""
+    if hasattr(batch, 'yc_raw'):
+        batch.yc = torch.sigmoid(batch.yc_raw) - 0.5
+        if hasattr(batch, 'yt'):
+            batch.y = torch.cat([batch.yc, batch.yt], dim=1)
+    if hasattr(batch, 'xc_raw'):
+        batch.xc = torch.tanh(batch.xc_raw)
+        if hasattr(batch, 'xt'):
+            batch.x = torch.cat([batch.xc, batch.xt], dim=1)
+
+def compress(args, model):
+    # compress a trained model to find num_ind representitive points
+    if args.mode != 'compress': return
+
+    if not osp.exists(args.root):
+        import shutil
+        shutil.copytree(args.root.replace(args.expid, 'base'), args.root)
+
+    ckpt = torch.load(osp.join(args.root, 'ckpt.tar'))
+
+    model.load_state_dict(ckpt.model)
+
+    if args.eval_logfile is None:
+        eval_logfile = f'compress_lr{args.lr}_{args.comp_init_method}_ctx{args.comp_num_ctx}_tar{args.comp_num_tar}_r{args.num_repr}'
+        eval_logfile += '.log'
+    else:
+        eval_logfile = args.eval_logfile
+
+    os.makedirs(args.root, exist_ok=True)
+    filename = os.path.join(args.root, eval_logfile)
+    logger = get_logger(filename, mode='w')
+
+    batches = gen_evalset(args)
+
+    line = 'Compressing\n'
+    torch.manual_seed(args.eval_seed)
+    if args.device == 'cuda':
+        torch.cuda.manual_seed(args.eval_seed)
+
+    ravg = RunningAverage()
+    model.eval()
+
+    learnable_pts = collect_learnable_pts(batches)
+    if not learnable_pts:
+        # random / grid: representatives are fixed, just evaluate them
+        print("Total trainable parameters: 0")
+        epoch = 0
+        logger.info(eval_compression(args, model, batches, epoch, None) + '\n')
+        visualize_eval_batches(args, batches, model, 1)
+        num_epochs = 0
+    else:
+        optimizer = torch.optim.Adam(learnable_pts, lr=args.lr)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=args.num_epochs*len(batches))
+        print("Total trainable parameters:", sum(p.numel() for p in learnable_pts))
+        num_epochs = args.num_epochs
+
+    for epoch in range(1, num_epochs+1):
+        optimizer.zero_grad()
+        for b in batches:
+            optimizer.zero_grad()
+
+            batch = b["batch_tr"]
+            for key, val in batch.items():
+                batch[key] = val.to(args.device)
+            _decode_yc(batch)
+
+            if args.model == 'fnp':
+                outs = model(batch, compress=True, compute_ll=False)
+                outs.loss.mean().backward()
+            else:
+                outs = model(batch)
+                outs.tar_nll.backward()
+
+            optimizer.step()
+            scheduler.step()
+
+            outs.n_ctx = batch.xc.shape[-2]
+            outs.n_tar = batch.xt.shape[-2]
+
+            for key, val in outs.items():
+                ravg.update(key, val)
+
+        if epoch % 2 == 0 or epoch == 1:
+            line = f'celeba:{args.model}:{args.expid} step {epoch} '
+            line += f'lr {optimizer.param_groups[0]["lr"]:.3e} '
+            line += f"[tar_loss] "
+            line += ravg.info()
+            logger.info(line)
+
+        if epoch % args.eval_freq == 0 or epoch == 1:
+            line = eval_compression(args, model, batches, epoch, None)
+            logger.info(line + '\n')
+
+        if epoch % args.animate_freq == 0 or epoch == 1:
+            visualize_eval_batches(args, batches, model, epoch)
+
+        ravg.reset()
+
+    torch.manual_seed(time.time())
+    if args.device == 'cuda':
+        torch.cuda.manual_seed(time.time())
+
+    def get_original_loss():
+        ravg.clear()  # drop compression-only keys (e.g. recon_mse) left at cnt 0 by reset()
+        with torch.no_grad():
+            for batch in tqdm(batches, ascii=True):
+                orig_batch = AttrDict()
+                orig_batch.xc = batch['batch_tr'].xt
+                orig_batch.yc = batch['batch_tr'].yt
+                orig_batch.xt = batch['batch_te'].xt
+                orig_batch.yt = batch['batch_te'].yt
+                orig_batch.x = torch.cat([orig_batch.xc, orig_batch.xt], dim=1)
+                orig_batch.y = torch.cat([orig_batch.yc, orig_batch.yt], dim=1)
+
+                for key, val in orig_batch.items():
+                    orig_batch[key] = val.to(args.device)
+
+                if args.model == 'fnp':
+                    outs = model(orig_batch, compress=True)
+                else:
+                    outs = model(orig_batch)
+
+                outs.n_ctx = orig_batch.xc.shape[-2]
+                outs.n_tar = orig_batch.xt.shape[-2]
+
+                for key, val in outs.items():
+                    ravg.update(key, val)
+
+            line = f'{args.expid}:{args.model}:{args.expid} step {epoch} '
+            line += f"[original_loss] "
+            line += ravg.info()
+            logger.info(line)
+
+    get_original_loss()
+    return line
+
+def predict_chunked(model, model_name, xc, yc, xt, num_samples=50, chunk=5):
+    """model.predict(..., num_samples) but, for FlowNP, `chunk` samples at a time.
+    FNP.predict runs its transformer on num_samples*B sequences of len(xc)+len(xc)+len(xt)
+    tokens at once; 50 samples with a 784-pixel context needs >8 GiB for one attention map."""
+    if model_name != 'fnp':
+        return model.predict(xc, yc, xt, num_samples=num_samples)
+    locs = [model.predict(xc, yc, xt, num_samples=min(chunk, num_samples - i)).loc
+            for i in range(0, num_samples, chunk)]
+    return torch.distributions.Normal(torch.cat(locs, 0), model.fake_output_scale)
+
+
+selected_flat=None
+def visualize_eval_batches(args, eval_batches, model, step):
+    shape = (3, 32, 32)
+    col_titles = [
+        "Representatives",
+        "Context pixels",
+        "Predicted context",
+        "True targets",
+        "Model true pred"
+    ]
+    n = 2 if ((args.model == 'tnpa' and 'recon' in args.expid) or args.model == 'fnp') else 6
+
+    model.eval()
+    B = eval_batches[0]['batch_te'].xt.shape[0]
+
+    global selected_flat
+    if step == 1:
+        selected_flat = torch.randperm(len(eval_batches) * B)[-n:]
+
+        if 'single' in args.expid:
+            selected_flat = selected_flat[:1]
+
+    # --- gather (ORDER PRESERVING, correct) ---
+    def _gather(key):
+        rows = []
+        for flat_idx in selected_flat:
+            b_idx = flat_idx // B
+            local_i = flat_idx % B
+
+            src = eval_batches[b_idx][key]
+
+            row = AttrDict()
+            for k, v in src.items():
+                row[k] = v[local_i:local_i + 1]
+
+            rows.append(row)
+
+        combined = AttrDict()
+        for k in rows[0].keys():
+            combined[k] = torch.cat([r[k] for r in rows], dim=0)
+
+        return combined
+
+    batch_tr = _gather('batch_tr')
+    batch_te = _gather('batch_te')
+
+    _decode_yc(batch_tr)
+    _decode_yc(batch_te)
+
+    # --- prediction helper ---
+    def _predict(xc, yc, xt, sample = False, num_tar_samples=1):
+        if sample:
+            mean = model.sample(xc, yc, xt, num_samples=num_tar_samples)
+            return mean
+        else:
+            outs = model.predict(xc, yc, xt) if args.model == 'tnpd' else predict_chunked(model, args.model, xc, yc, xt)
+            mean = outs.mean if hasattr(outs, 'mean') else outs.loc
+            if mean.dim() == 4:  # (S, B, N, C)
+                mean = mean.mean(dim=0)
+            return mean
+
+    # --- build columns ---
+    with torch.no_grad():
+        col0 = task_to_img_single(batch_tr.xc, batch_tr.yc, shape)
+        col1 = task_to_img_single(batch_tr.xt, batch_tr.yt, shape)
+
+        pred2 = _predict(batch_tr.xc, batch_tr.yc, batch_tr.xt)
+        col2 = task_to_img_single(batch_tr.xt, pred2, shape)
+
+        col3 = task_to_img_single(batch_te.xt, batch_te.yt, shape)
+
+        pred4 = _predict(batch_tr.xt, batch_tr.yt, batch_te.xt)
+        col4 = task_to_img_single(batch_te.xt, pred4, shape)
+
+        pred5 = _predict(batch_te.xc, batch_te.yc, batch_te.xt)
+        col5 = task_to_img_single(batch_te.xt, pred5, shape)
+
+        raw_cols = [col0, col1, col2, col3, col4, col5]
+        cols = []
+
+        for col_imgs in raw_cols:
+            arr = (col_imgs.clamp(0, 1) * 255).byte().cpu().numpy()
+            arr = arr.transpose(0, 2, 3, 1)  # (n, H, W, C)
+
+            if arr.shape[-1] == 1:
+                arr = arr.repeat(3, axis=-1)
+
+            cols.append(arr)
+
+    actual_n = cols[0].shape[0]
+
+    # --- plotting ---
+    col_titles = col_titles + [f'Target pred from repr']
+    fig, axes = plt.subplots(actual_n, len(cols), figsize=(12, actual_n * 2))
+
+    if actual_n == 1:
+        axes = axes[np.newaxis, :]
+
+    for col_idx, title in enumerate(col_titles):
+        axes[0, col_idx].set_title(title, fontsize=9)
+
+    for row in range(actual_n):
+        for col_idx in range(len(cols)):
+            axes[row, col_idx].imshow(cols[col_idx][row])
+            axes[row, col_idx].axis('off')
+
+    plt.tight_layout()
+
+    plt_name = (
+        f'compressed_lr{args.lr}_{args.comp_init_method}_ctx{args.comp_num_ctx}'
+        f'_tar{args.comp_num_tar}_r{args.num_repr}_{step}'
+    )
+    save_path = osp.join(args.root, f'{plt_name}.png')
+
+    plt.savefig(save_path, dpi=100, bbox_inches='tight')
+    plt.close(fig)
+
+def eval_compression(args, model, eval_batches, step, ravg):
+    line = f'Evaluating compression\n'
+    if ravg is None:
+        ravg = RunningAverage()
+
+    with torch.no_grad():
+        for batch_dict in tqdm(eval_batches, ascii=True):
+            batch = batch_dict['batch_te']
+            for key, val in batch.items():
+                batch[key] = val.to(args.device)
+            _decode_yc(batch)
+
+            if args.model == 'fnp':
+                outs = model(batch, reduce_ll=False, compress=True)
+            else:
+                outs = model(batch, reduce_ll=False)
+
+            outs.n_ctx = batch.xc.shape[-2]
+            outs.n_tar = batch.xt.shape[-2]
+
+            if 'recon' in args.expid:
+                # mse between the image predicted from the representatives and the original image
+                orig = batch_dict['batch_tr']
+                pred = model.predict(batch.xc, batch.yc, orig.xt.to(args.device)) if args.model == 'tnpd' \
+                    else predict_chunked(model, args.model, batch.xc, batch.yc, orig.xt.to(args.device))
+                mean = pred.mean if hasattr(pred, 'mean') else pred.loc
+                if mean.dim() == 4:  # (S, B, N, C)
+                    mean = mean.mean(dim=0)
+                outs.recon_mse = ((mean - orig.yt.to(args.device)) ** 2).mean()
+
+            for key, val in outs.items():
+                if isinstance(val, torch.Tensor):
+                    ravg.update(key, val.mean().item())
+                else:
+                    ravg.update(key, val)
+
+    line += f'{args.expid}:{args.model}:{args.expid}'
+    line += ravg.info()
+
+    return line
 
 def eval(args, model):
     if args.mode == 'eval':

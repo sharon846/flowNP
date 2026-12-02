@@ -83,7 +83,9 @@ class FNP(nn.Module):
         self.solver = ODESolver(velocity_model=self.predict_velocity)
 
  
-    def forward(self, batch, num_samples=None, reduce_ll=True, compress=False):
+    def forward(self, batch, num_samples=None, reduce_ll=True, compress=False, compute_ll=True):
+        # compress=True: also return the flow-matching loss in eval mode (representative fitting).
+        # compute_ll=False: skip the likelihood ODE (not needed for the fitting backward pass).
         outs = AttrDict()
         if self.training or compress:
             y0 = torch.randn_like(batch.yt).to(batch.yt.device)
@@ -92,7 +94,8 @@ class FNP(nn.Module):
             
             pred = self.predict_velocity(yt, t, batch)
             outs.loss = nn.MSELoss()(pred, batch.yt-y0)
-        if not self.training or compress:
+        
+        if not self.training and compute_ll:
             y1 = batch.yt
             gaussian_log_density = MultivariateNormal(
                 torch.zeros(y1.shape[2], device=y1.device), 
@@ -135,8 +138,16 @@ class FNP(nn.Module):
         return Normal(yt[:, xc.shape[1]:].reshape(num_samples, batch_size, num_target, yc.shape[2]), self.fake_output_scale)
 
     @torch.no_grad()
-    def sample(self, xc, yc, xt, num_samples=50, return_dist=False):
-        dist = self.predict(xc=xc, yc=yc, xt=xt, num_samples=num_samples)  # Normal(...)
-        if return_dist:
-            return dist
-        return dist.sample()  # or dist.sample()
+    def sample(self, xc, yc, xt, num_samples, avg_by=5, return_dist=False):
+        #dist = self.predict(xc=xc, yc=yc, xt=xt, num_samples=num_samples)  # Normal(...)
+        #if return_dist:
+        #    return dist
+        #return dist.sample()  # or dist.sample()
+
+        py = self.predict(xc, yc, xt, num_samples=num_samples)
+
+        # Shape: [avg_by, num_samples, ...]
+        samples = py.sample(torch.Size([avg_by]))
+
+        # Average over the avg_by dimension
+        return samples.mean(dim=0)

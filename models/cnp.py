@@ -48,6 +48,15 @@ class CNP(nn.Module):
 
         return self.dec(encoded, xt)
 
+    def sample(self, xc, yc, xt, num_samples, avg_by=50):
+        py = self.predict(xc, yc, xt)
+
+        # Shape: [avg_by, num_samples, ...]
+        samples = py.sample(torch.Size([avg_by, num_samples]))
+
+        # Average over the avg_by dimension
+        return samples.mean(dim=0)
+
     def forward(self, batch, num_samples=None, reduce_ll=True, weights=None):
         outs = AttrDict()
         py = self.predict(batch.xc, batch.yc, batch.x, weights=weights)

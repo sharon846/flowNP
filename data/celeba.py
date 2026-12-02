@@ -8,18 +8,15 @@ class CelebA(object):
         self.data, self.targets = torch.load(
                 osp.join(datasets_path, 'celeba',
                     'train.pt' if train else 'eval.pt'))
-        self.data = self.data.float() / 255.0
-
-        if train:
-            self.data, self.targets = self.data, self.targets
-        else:
-            self.data, self.targets = self.data, self.targets
+        # keep the images as uint8 (the .pt files store them as int64, 8x larger
+        # than needed) and convert to float in [0,1] per sample instead
+        self.data = self.data.to(torch.uint8)
 
     def __len__(self):
         return len(self.data)
 
     def __getitem__(self, index):
-        return self.data[index], self.targets[index]
+        return self.data[index].float() / 255.0, self.targets[index]
 
 if __name__ == '__main__':
     import os

@@ -3,7 +3,7 @@ from attrdictionary import AttrDict
 from torch.distributions import StudentT
 
 def img_to_task(img, num_ctx=None,
-        max_num_points=None, ctx_mode=0, target_all=False):
+        max_num_points=None, ctx_mode=0, target_all=False, t_noise=None):
 
     B, C, H, W = img.shape
     num_pixels = H*W
@@ -28,24 +28,37 @@ def img_to_task(img, num_ctx=None,
             .transpose(-2, -1) - 0.5).to(img.device)
 
     # should target be all points?
+    if t_noise is not None:
+        batch.y += t_noise * StudentT(2.1).rsample(batch.y.shape).to(img.device)
+
     batch.xc = batch.x[:,:num_ctx]
     batch.xt = batch.x[:,num_ctx:]
-    batch.yc = batch.y[:,:num_ctx] 
+    batch.yc = batch.y[:,:num_ctx]
     batch.yt = batch.y[:,num_ctx:]
 
     return batch
 
-def img_to_same_ctx_target(img, ctx_mode=1):
+def img_to_same_ctx_target(img, num_ctx=None, ctx_mode=1):
+    num_pixels = img.shape[2] * img.shape[3]
     batch = img_to_task(
         img,
-        num_ctx=img.shape[2] * img.shape[3],
+        num_ctx=num_pixels,
         ctx_mode=ctx_mode,
         target_all=True
     )
 
-    # make targets identical to context
+    # targets (and x/y) correspond to the entire image
     batch.xt = batch.xc
     batch.yt = batch.yc
+    batch.x = batch.xc
+    batch.y = batch.yc
+
+    # context is a random subset of num_ctx points drawn from the image
+    num_ctx = num_ctx or num_pixels
+    B = batch.x.shape[0]
+    idxs = torch.cuda.FloatTensor(B, num_pixels).uniform_().argsort(-1)[..., :num_ctx].to(img.device)
+    batch.xc = torch.gather(batch.x, 1, idxs.unsqueeze(-1).repeat(1, 1, batch.x.shape[-1]))
+    batch.yc = torch.gather(batch.y, 1, idxs.unsqueeze(-1).repeat(1, 1, batch.y.shape[-1]))
 
     return batch
 

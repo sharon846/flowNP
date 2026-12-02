@@ -61,5 +61,6 @@ class CANP(nn.Module):
             else:
                 outs.ctx_ll = ll[...,:num_ctx]
                 outs.tar_ll = ll[...,num_ctx:]
-
+            outs.tar_nll = -outs.tar_ll
+            outs.ctx_nll = -outs.ctx_ll
         return outs

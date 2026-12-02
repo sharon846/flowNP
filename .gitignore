@@ -4,3 +4,5 @@ output
 _plots
 _plots_gp
 __pycache__
+data/celeba/
+data/MNIST

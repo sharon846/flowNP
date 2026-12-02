@@ -52,8 +52,10 @@ class TNPD(TNP):
         outs = AttrDict()
         if reduce_ll:
             outs.tar_ll = pred_tar.log_prob(batch.yt).sum(-1).mean()
+            outs.tar_nll = -outs.tar_ll
         else:
             outs.tar_ll = pred_tar.log_prob(batch.yt).sum(-1)
+            outs.tar_nll = -outs.tar_ll
         outs.loss = - (outs.tar_ll)
 
         return outs
@@ -74,3 +76,7 @@ class TNPD(TNP):
             std = torch.exp(std)
 
         return Normal(mean, std)
+
+    def sample(self, xc, yc, xt, num_samples=1):
+        res = self.predict(xc, yc, xt)
+        return torch.stack([res.sample() for _ in range(num_samples)])

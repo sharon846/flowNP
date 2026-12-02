@@ -1,3 +1,9 @@
+# run from anywhere: put the repo root on sys.path and make it the cwd (paths are root-relative)
+import os as _os, sys as _sys
+_ROOT = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+_sys.path.insert(0, _ROOT)
+_os.chdir(_ROOT)
+
 import os
 import os.path as osp
 from sys import argv
